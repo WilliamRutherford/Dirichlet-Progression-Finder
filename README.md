@@ -232,7 +232,19 @@ specializes doubling for `p < 2^63`. A first A/B was inconclusive
 favored the candidate in every pair (3,078 vs 3,179 ms median);
 combined over 10 runs per side: 3,154 vs 3,292 ms mean (−4.2%),
 all runs byte-identical.
-A split sieve/MR design (separate sieve and
+A dedicated `gpu_mont_square` (full-product formation with 3
+multiplications instead of 4, then the two CIOS reduction steps) was
+rejected unloaded at sieve 50: 3,619 ms vs 3,471 ms median for 100M `s`
+at `s = 1125873176308` (+4.3%, candidate slower in 6 of 8 runs, all
+runs byte-identical) — the extra middle-term carry bookkeeping costs
+more than the saved `muladd_ptx`. The generalized (multi-factor)
+Pocklington path was likewise rejected: even after three host
+factorization rewrites, host trial division (~58 ms per 1M-`s` chunk)
+could not hide behind the ~13 ms kernel. A 32-wide sieve block
+(progressive-window first step) was rejected: 4,872 ms vs 3,305 ms
+median for 100M `s` at `s = 1125873176308` (+47%, every candidate run
+slower, all runs byte-identical) — the per-block prime-loop overhead
+doubles while total marking work is unchanged. A split sieve/MR design (separate sieve and
 MR kernels so the MR kernel could run at full occupancy) was also
 rejected unloaded: 6,922 ms vs 6,700 ms median for 100M `s` at
 `s = 1125873176308` (~3.3% slower, every candidate run slower than
