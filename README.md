@@ -184,7 +184,55 @@ show up in contended 5M full-kernel checks, so the unloaded harness
 was the deciding test. `DP_TILE=3` was also rejected unloaded
 (7,078 ms vs 6,760 ms median for 100M `s`, every candidate run slower
 than every control run, all runs byte-identical), so TILE 2 stays the
-default. A split sieve/MR design (separate sieve and
+default. A later round (deferred `max_n` division, `__ffsll` candidate
+enumeration in the tile kernel, and allocating the device output buffer
+once instead of per 1M-`s` chunk) measured 4,001 ms vs 5,984 ms median
+for 100M `s` at `s = 1125873176308` with `--sieve 100` (−33.1%, every
+candidate run faster, all 8 runs byte-identical). The kernel-side
+changes alone do not explain this — register counts (N=25: 124→120,
+N=15: 94→92) and SASS size (10,741 vs 10,837 lines for `<25, 2>`) are
+essentially unchanged — so the win is attributed to removing the
+per-chunk `cudaMalloc`/`cudaFree` and redundant
+`cudaDeviceSynchronize()` on the host. The sieve-50 GPU default was
+re-tested on the new kernel: 3,476 ms vs 3,918 ms median for 100M `s`
+at `s = 1125873176308` (−11.2%, every candidate run faster, all 8 runs
+byte-identical), so sieve 50 stays the GPU default. `DP_TILE=3` was
+also re-tested on the new kernel at sieve 100: 3,997 ms vs 3,918 ms
+median for 100M `s` (every candidate run slower, all runs
+byte-identical). `DP_TILE=4` gave 4,045 ms vs 4,011 ms median
+(overlapping ranges, no win), so TILE 2 stays the default. A Pocklington
+large-prime-factor path was then added to the GPU tile kernel: when a
+prime factor `q` of `s` satisfies `q² > p`, a single short exponentiation
+plus `y^q` proves primality (or compositeness) exactly, replacing the
+seven MR witnesses; the largest prime factor of each `s` is computed by
+parallel segmented trial division on the host, overlapped with the
+kernel. Measured unloaded at sieve 50: 3,332 ms vs 4,114 ms median for
+100M `s` at `s = 1125873176308` (−19.0%, every candidate run faster, all
+8 runs byte-identical; coverage measured at 63.1% of first primes).
+Sieve 37 was re-tested on the Pocklington kernel: 3,354 ms vs 3,316 ms
+median for 100M `s` at `s = 1125873176308` (overlapping ranges, no
+win, all runs byte-identical), so sieve 50 stays the GPU default.
+Sieve 25 needed a `case 9` tile dispatch first (it previously fell
+back to the generic v1 kernel, measuring 5,327 vs 3,103 ms median);
+with the dispatch it was a wash: 3,290 ms vs 3,245 ms median for
+100M `s` at `s = 1125873176308` (two pairs each way, all runs
+byte-identical), so sieve 50 stays the GPU default.
+`DP_TILE=1` was re-tested on the current kernel at sieve 50:
+3,140 ms vs 3,106 ms median for 100M `s` at `s = 1125873176308`
+(control faster in both pairs, all runs byte-identical), so TILE 2
+stays the default. `DP_BLOCK=256` was likewise re-tested on the
+current kernel at sieve 50: 3,126 ms vs 3,082 ms median for 100M `s`
+at `s = 1125873176308` (control faster in both pairs, all runs
+byte-identical), so BLOCK 128 stays the default. A Montgomery setup
+cleanup was then adopted: `gpu_mont_expmod` handles
+the low exponent bit directly (saving a wasted `mont_one * factor`
+multiply for odd exponents, the MR case) and `gpu_mont_context`
+specializes doubling for `p < 2^63`. A first A/B was inconclusive
+(3,359 vs 3,518 ms median, overlapping), but a 3-rep confirmation
+favored the candidate in every pair (3,078 vs 3,179 ms median);
+combined over 10 runs per side: 3,154 vs 3,292 ms mean (−4.2%),
+all runs byte-identical.
+A split sieve/MR design (separate sieve and
 MR kernels so the MR kernel could run at full occupancy) was also
 rejected unloaded: 6,922 ms vs 6,700 ms median for 100M `s` at
 `s = 1125873176308` (~3.3% slower, every candidate run slower than

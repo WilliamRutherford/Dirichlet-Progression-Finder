@@ -83,7 +83,13 @@ constexpr u64 kDefaultSteps = 100000000;
 constexpr u64 kDefaultSieveLimit = 100;
 // GPU tile kernel: sieve 50 (15 primes) beat sieve 100 by 23.4% in the
 // unloaded 100M harness (median 5,442 vs 7,100 ms); sieve 37 was a wash
-// (-0.5%, overlapping).  CPU path keeps 100 (tuned there).
+// (-0.5%, overlapping).  Re-tested on the host-fix kernel: 3,476 vs
+// 3,918 ms median (-11.2%, every run faster, byte-identical).  On the
+// Pocklington kernel sieve 37 was again a wash (3,354 vs 3,316 ms
+// median, overlapping).  Sieve 25 with the tile dispatch added
+// (case 9) was also a wash (3,290 vs 3,245 ms median, two pairs
+// each way), so 50 stays the GPU default.  CPU path keeps 100
+// (tuned there).
 constexpr u64 kDefaultGpuSieveLimit = 50;
 constexpr std::size_t kBlockSize = 64;
 

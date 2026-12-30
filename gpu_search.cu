@@ -15,7 +15,12 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <future>
+#include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -41,6 +46,13 @@ struct GpuMontgomery {
     u64 mont_one;  // R mod p (value after 64 doublings)
 };
 
+// For p < 2^63, x < p implies 2x < 2^64, so doubling never wraps
+// and the high-bit test in double_mod() is unnecessary.
+__device__ __forceinline__ u64 double_mod_small(u64 x, u64 p) {
+    const u64 lo = x << 1;
+    return lo >= p ? lo - p : lo;
+}
+
 __device__ GpuMontgomery gpu_mont_context(u64 p) {
     GpuMontgomery ctx;
     ctx.p = p;
@@ -50,13 +62,23 @@ __device__ GpuMontgomery gpu_mont_context(u64 p) {
     #pragma unroll
     for (int i = 0; i < 5; ++i) inv *= (2u - ctx.p_lo * inv);
     ctx.nprime32 = -inv;
-    u64 x = 1;
-    #pragma unroll
-    for (int i = 0; i < 64; ++i) x = double_mod(x, p);  // R mod p
-    ctx.mont_one = x;
-    #pragma unroll
-    for (int i = 0; i < 64; ++i) x = double_mod(x, p);  // 2^128 mod p
-    ctx.r2 = x;
+    if (p < (1ULL << 63)) {
+        u64 x = 1;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) x = double_mod_small(x, p);  // R mod p
+        ctx.mont_one = x;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) x = double_mod_small(x, p);  // 2^128 mod p
+        ctx.r2 = x;
+    } else {
+        u64 x = 1;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) x = double_mod(x, p);  // R mod p
+        ctx.mont_one = x;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) x = double_mod(x, p);  // 2^128 mod p
+        ctx.r2 = x;
+    }
     return ctx;
 }
 
@@ -119,18 +141,69 @@ __device__ __forceinline__ u64 gpu_mont_mul(u64 a, u64 b,
 }
 
 __device__ u64 gpu_mont_expmod(u64 a, u64 exp, const GpuMontgomery &ctx) {
-    u64 result = ctx.mont_one;  // R mod p
+    if (exp == 0) return ctx.mont_one;  // R mod p
+    // Handle the low bit directly: when it is set, result starts at the
+    // encoded base instead of multiplying mont_one * factor (which is
+    // just factor), saving one Montgomery multiply for odd exponents
+    // -- the common case for Miller-Rabin d, which is always odd.
+    // Unloaded A/B (3 reps, plus a 2-rep run): combined mean 3,154 vs
+    // 3,292 ms for 100M s (-4.2%), every pair faster, byte-identical.
     u64 factor = gpu_mont_mul(a, ctx.r2, ctx);  // a*R mod p
+    u64 result = (exp & 1) ? factor : ctx.mont_one;
+    exp >>= 1;
     while (exp > 0) {
+        factor = gpu_mont_mul(factor, factor, ctx);
         if (exp & 1) result = gpu_mont_mul(result, factor, ctx);
         exp >>= 1;
-        if (exp) factor = gpu_mont_mul(factor, factor, ctx);
     }
     return result;
 }
 
+__device__ u64 gpu_gcd(u64 a, u64 b) {
+    while (b) {
+        const u64 t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+// Pocklington large-prime-factor test for p = s*n + 1, using a prime
+// factor q of s with q^2 > p.  Returns 1 = proven prime,
+// 0 = proven composite, -1 = inconclusive (base 2 failed the GCD
+// condition; fall back to Miller-Rabin).  The exponent (p-1)/q is
+// s_over_q * n, and y^q reuses the short exponentiation: total work
+// is about one MR witness instead of seven.  Unloaded A/B at sieve
+// 50: 3,332 vs 4,114 ms median for 100M s (-19.0%, byte-identical).
+__device__ int gpu_pocklington(u64 p, u64 q, u64 s_over_q, u64 n,
+                               const GpuMontgomery &ctx) {
+    const u64 e = s_over_q * n;  // (p-1)/q
+    // expmod returns the Montgomery-encoded value; convert y back to
+    // plain form before raising it to q and taking gcd(y-1, p).
+    const u64 y = gpu_mont_mul(gpu_mont_expmod(2, e, ctx), 1, ctx);
+    if (gpu_mont_expmod(y, q, ctx) != ctx.mont_one) return 0;  // Fermat fail
+    const u64 g = gpu_gcd(y - 1, p);
+    if (g == 1) return 1;   // Pocklington certificate
+    if (g < p) return 0;    // nontrivial factor
+    return -1;              // y == 1: base 2 inconclusive
+}
+
 // Deterministic Miller-Rabin for 64-bit p; tiers identical to the CPU
-// is_prime() in DirichletProgression.cpp.
+// is_prime() in DirichletProgression.cpp.  When q is a prime factor of
+// s with q^2 > p, the Pocklington test runs first; it is exact, so
+// results are identical to the MR-only path.
+__device__ bool gpu_is_prime(u64 p, bool covers_37);
+
+__device__ bool gpu_is_prime_q(u64 p, bool covers_37, u64 q,
+                               u64 s_over_q, u64 n) {
+    if (p > 2 && q >= 2 && q > p / q) {
+        const GpuMontgomery ctx = gpu_mont_context(p);
+        const int r = gpu_pocklington(p, q, s_over_q, n, ctx);
+        if (r != -1) return r == 1;
+    }
+    return gpu_is_prime(p, covers_37);  // ineligible or inconclusive
+}
+
 __device__ bool gpu_is_prime(u64 p, bool covers_37) {
     if (p < 2) return false;
     static const u64 kSmall[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37};
@@ -238,7 +311,7 @@ __global__ void first_prime_tile_kernel(u64 start, u64 count,
                                         const u64 *primes,
                                         const u64 *first_n,
                                         const u64 *offsets, int covers_37,
-                                        u64 *out) {
+                                        const u64 *largest_q, u64 *out) {
     const u64 tidx = static_cast<u64>(blockIdx.x) * blockDim.x + threadIdx.x;
     const u64 s_base = start + tidx * TILE;
     if (s_base >= start + count) return;
@@ -253,6 +326,10 @@ __global__ void first_prime_tile_kernel(u64 start, u64 count,
         const u64 idx = tidx * TILE + t;
         if (idx >= count) return;
         const u64 s = s_base + t;
+        // Largest prime factor of s (0 when unavailable): enables the
+        // Pocklington path whenever q^2 > p for a candidate.
+        const u64 lpf = largest_q ? __ldg(largest_q + idx) : 0;
+        const u64 s_over_q = lpf >= 2 ? s / lpf : 0;
         // next_n[pi] is the next n killed by prime pi, or UINT64_MAX
         // when q | s (never killed): the marking loop below then never
         // fires for that prime, so no separate active flag is needed.
@@ -264,7 +341,12 @@ __global__ void first_prime_tile_kernel(u64 start, u64 count,
             // Advance residue to (s + 1) mod q for the next s in the tile.
             if (++residues[pi] == q) residues[pi] = 0;
         }
-        const u64 max_n = (UINT64_MAX - 1) / s;
+        // Defer the 64-bit division for max_n: the first block (n = 1..64)
+        // is overflow-free whenever s <= (UINT64_MAX - 1) / 64, which
+        // covers the whole current frontier, so most s never divide.
+        // The division runs only if a later block is actually needed.
+        bool max_n_ready = s > (UINT64_MAX - 1) / 64;
+        u64 max_n = max_n_ready ? (UINT64_MAX - 1) / s : UINT64_MAX;
         u64 result = 0;
         for (u64 block_start = 1;; block_start += 64) {
             if (block_start > max_n) break;
@@ -280,15 +362,25 @@ __global__ void first_prime_tile_kernel(u64 start, u64 count,
                     next_n[pi] += q;
                 }
             }
-            #pragma unroll
-            for (int i = 0; i < 64; ++i) {
-                if (mask & (1ULL << i)) continue;
+            // Enumerate only surviving candidates, in ascending n
+            // order, instead of scanning all 64 mask bits.
+            u64 candidates = ~mask;
+            while (candidates) {
+                const int i = __ffsll(candidates) - 1;
+                candidates &= candidates - 1;
                 const u64 n = block_start + static_cast<u64>(i);
                 if (n > max_n) break;
                 const u64 p = s * n + 1;
-                if (gpu_is_prime(p, covers_37 != 0)) { result = p; break; }
+                if (gpu_is_prime_q(p, covers_37 != 0, lpf, s_over_q, n)) {
+                    result = p;
+                    break;
+                }
             }
             if (result != 0) break;
+            if (!max_n_ready) {
+                max_n = (UINT64_MAX - 1) / s;
+                max_n_ready = true;
+            }
         }
         out[idx] = result;
     }
@@ -335,6 +427,79 @@ SieveTables build_tables(u64 limit) {
     return data;
 }
 
+// Simple sieve for the trial primes needed by the largest-prime-factor
+// computation (primes up to sqrt of the largest s in the batch).
+std::vector<u64> sieve_primes_up_to(u64 limit) {
+    std::vector<bool> composite(static_cast<std::size_t>(limit) + 1, false);
+    std::vector<u64> primes;
+    for (u64 i = 2; i <= limit; ++i) {
+        if (!composite[static_cast<std::size_t>(i)]) {
+            primes.push_back(i);
+            if (i <= limit / i)
+                for (u64 j = i * i; j <= limit; j += i)
+                    composite[static_cast<std::size_t>(j)] = true;
+        }
+    }
+    return primes;
+}
+
+// Largest prime factor of each s in [start, start + count), computed by
+// segmented trial division over the given trial primes (all primes up
+// to sqrt(start + count - 1)).  Partitioned across host threads; each
+// thread owns a disjoint slice of the output.  Returns 0 for s == 1.
+// After trial division by all primes <= sqrt(end), any residual > 1 is
+// prime (a composite residual would have a factor <= sqrt(end)).
+std::vector<u64> largest_prime_factors(u64 start, u64 count,
+                                       const std::vector<u64> &primes) {
+    std::vector<u64> out(static_cast<std::size_t>(count), 0);
+    if (count == 0) return out;
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    if (hw > count) hw = static_cast<unsigned>(count);
+    auto worker = [&](u64 sub_start, u64 sub_count) {
+        std::vector<u64> residual(static_cast<std::size_t>(sub_count));
+        for (u64 i = 0; i < sub_count; ++i)
+            residual[static_cast<std::size_t>(i)] = sub_start + i;
+        const u64 sub_end = sub_start + sub_count;
+        for (u64 q : primes) {
+            const u64 first = (sub_start + q - 1) / q * q;
+            for (u64 v = first; v < sub_end; v += q) {
+                const std::size_t i = static_cast<std::size_t>(v - sub_start);
+                while (residual[i] % q == 0) {
+                    residual[i] /= q;
+                    out[static_cast<std::size_t>(sub_start - start + i)] = q;
+                }
+            }
+        }
+        for (u64 i = 0; i < sub_count; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(sub_start - start + i);
+            if (residual[static_cast<std::size_t>(i)] > 1 &&
+                residual[static_cast<std::size_t>(i)] > out[idx])
+                out[idx] = residual[static_cast<std::size_t>(i)];
+        }
+    };
+    if (hw == 1) {
+        worker(start, count);
+        return out;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(hw - 1);
+    const u64 base = count / hw;
+    const u64 rem = count % hw;
+    u64 offset = 0;
+    for (unsigned t = 0; t < hw; ++t) {
+        const u64 len = base + (t < rem ? 1 : 0);
+        if (t == 0) {
+            worker(start, len);
+        } else {
+            threads.emplace_back(worker, start + offset, len);
+        }
+        offset += len;
+    }
+    for (auto &th : threads) th.join();
+    return out;
+}
+
 bool check(cudaError_t err, std::string &err_msg) {
     if (err != cudaSuccess) {
         err_msg = cudaGetErrorString(err);
@@ -369,11 +534,13 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
     u64 *d_first_n = nullptr;
     u64 *d_offsets = nullptr;
     u64 *d_out = nullptr;
+    u64 *d_q = nullptr;  // largest prime factor per s (Pocklington path)
     auto cleanup = [&]() {
         if (d_primes) cudaFree(d_primes);
         if (d_first_n) cudaFree(d_first_n);
         if (d_offsets) cudaFree(d_offsets);
         if (d_out) cudaFree(d_out);
+        if (d_q) cudaFree(d_q);
     };
     if (!check(cudaMalloc(&d_primes, tables.primes.size() * sizeof(u64)), err) ||
         !check(cudaMalloc(&d_first_n, tables.first_n.size() * sizeof(u64)), err) ||
@@ -395,19 +562,46 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
     }
 
     // Chunk the range so the host-side result buffer stays bounded.
+    // Allocate the device output buffer once for the largest chunk and
+    // reuse it for every chunk.
     constexpr u64 kChunk = 1u << 20;
+    if (!check(cudaMalloc(&d_out, kChunk * sizeof(u64)), err)) {
+        cleanup();
+        return false;
+    }
+    // Pocklington path: factor each s on the host to get its largest
+    // prime factor.  Disabled when sqrt(max s) is too large to sieve
+    // cheaply (s > 1e14); the kernel then uses Miller-Rabin only.
+    const u64 pocklington_limit =
+        static_cast<u64>(std::sqrt(static_cast<long double>(start + steps - 1))) + 2;
+    const bool use_pocklington = pocklington_limit <= 10000000ULL;
+    std::vector<u64> trial_primes;
+    if (use_pocklington) {
+        trial_primes = sieve_primes_up_to(pocklington_limit);
+        if (!check(cudaMalloc(&d_q, kChunk * sizeof(u64)), err)) {
+            cleanup();
+            return false;
+        }
+    }
+    std::vector<u64> cur_q;
+    if (use_pocklington)
+        cur_q = largest_prime_factors(start, std::min(kChunk, steps), trial_primes);
     std::vector<u64> host_out;
     u64 max_p = initial_max_p;
     for (u64 done = 0; done < steps;) {
         const u64 chunk = std::min(kChunk, steps - done);
-        if (!check(cudaMalloc(&d_out, chunk * sizeof(u64)), err)) {
+        if (use_pocklington &&
+            !check(cudaMemcpy(d_q, cur_q.data(), chunk * sizeof(u64),
+                              cudaMemcpyHostToDevice), err)) {
             cleanup();
             return false;
         }
 #ifndef DP_BLOCK
 // 128 beat 256 by 1.9% unloaded at sieve 50 (5,379 vs 5,483 ms median,
 // 100M s, every candidate run faster); 512 lost by 2.8% (5,631 vs
-// 5,479 ms).  TILE stays 2.
+// 5,479 ms). 256 re-tested on the current kernel at sieve 50: 3,126 vs
+// 3,082 ms median (control faster in both pairs, byte-identical).
+// TILE stays 2.
 #define DP_BLOCK 128
 #endif
         const int block = DP_BLOCK;
@@ -419,6 +613,12 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
         auto launch_v2 = [&](auto tag) {
             constexpr int N = decltype(tag)::value;
 #ifndef DP_TILE
+// TILE 3 re-tested on the host-fix kernel at sieve 100: 3,997 vs
+// 3,918 ms median for 100M s (every candidate run slower,
+// byte-identical). TILE 4: 4,045 vs 4,011 ms median (overlapping
+// ranges, no win). TILE 1 re-tested on the Pocklington kernel at
+// sieve 50: 3,140 vs 3,106 ms median (control faster in both pairs,
+// byte-identical). So TILE 2 stays the default.
 #define DP_TILE 2
 #endif
             constexpr int TILE = DP_TILE;
@@ -428,10 +628,11 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
                                                block>>>(start + done, chunk,
                                                         d_primes, d_first_n,
                                                         d_offsets, covers,
-                                                        d_out);
+                                                        d_q, d_out);
         };
         switch (num_primes) {
             case 4: launch_v2(std::integral_constant<int, 4>{}); break;
+            case 9: launch_v2(std::integral_constant<int, 9>{}); break;
             case 10: launch_v2(std::integral_constant<int, 10>{}); break;
             case 12: launch_v2(std::integral_constant<int, 12>{}); break;
             case 15: launch_v2(std::integral_constant<int, 15>{}); break;
@@ -444,23 +645,27 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
                     num_primes, covers, d_out);
             } break;
         }
-        if (!check(cudaGetLastError(), err) ||
-            !check(cudaDeviceSynchronize(), err)) {
-            cudaFree(d_out);
-            d_out = nullptr;
+        if (!check(cudaGetLastError(), err)) {
             cleanup();
             return false;
+        }
+        // Factor the next chunk on the host while the GPU kernel runs;
+        // the synchronous copy below waits for the kernel, by which
+        // time the factorization is usually done too.
+        std::future<std::vector<u64>> next_q;
+        if (use_pocklington && done + chunk < steps) {
+            const u64 next_chunk = std::min(kChunk, steps - done - chunk);
+            next_q = std::async(std::launch::async, largest_prime_factors,
+                                start + done + chunk, next_chunk,
+                                std::cref(trial_primes));
         }
         host_out.resize(static_cast<std::size_t>(chunk));
         if (!check(cudaMemcpy(host_out.data(), d_out, chunk * sizeof(u64),
                               cudaMemcpyDeviceToHost), err)) {
-            cudaFree(d_out);
-            d_out = nullptr;
             cleanup();
             return false;
         }
-        cudaFree(d_out);
-        d_out = nullptr;
+        if (next_q.valid()) cur_q = next_q.get();
         // A 0 result means s*n + 1 overflowed u64 before any prime was
         // found: never merge or skip it.  Report overflow so the caller
         // aborts instead of falling back to (or trusting) other data.
