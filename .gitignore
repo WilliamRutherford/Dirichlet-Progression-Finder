@@ -1,2 +1,5 @@
 
 DirichletProgression.exe
+DirichletProgression-gpu.exe
+lib*.dll
+bench_results/
