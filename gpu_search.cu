@@ -6,7 +6,8 @@
 // The fast tile kernel (first_prime_tile_kernel) handles TILE
 // consecutive s per thread: s % q residues are computed once per tile
 // and advanced incrementally, sieve classes live in register arrays,
-// and mont_context builds r2 = 2^128 mod p by 128 cheap doublings.
+// and mont_context builds mont_one = R mod p by 64 cheap doublings
+// (no R^2: small bases are encoded by additions/doublings instead).
 // The generic first_prime_kernel (fallback for uncommon sieve sizes)
 // still computes s % q per prime per thread.  mont_mul itself is
 // division-free and matches the CPU version exactly.
@@ -42,8 +43,7 @@ struct GpuMontgomery {
     u32 p_lo;
     u32 p_hi;
     u32 nprime32;  // -p^{-1} mod 2^32
-    u64 r2;        // R^2 mod p, R = 2^64
-    u64 mont_one;  // R mod p (value after 64 doublings)
+    u64 mont_one;  // R mod p (value after 64 doublings), R = 2^64
 };
 
 // For p < 2^63, x < p implies 2x < 2^64, so doubling never wraps
@@ -51,6 +51,28 @@ struct GpuMontgomery {
 __device__ __forceinline__ u64 double_mod_small(u64 x, u64 p) {
     const u64 lo = x << 1;
     return lo >= p ? lo - p : lo;
+}
+
+// x + y mod p for x, y < p.  The comparison avoids forming x + y when
+// it would overflow; when it does overflow, unsigned wraparound in
+// x + y - p still yields the correct residue.
+__device__ __forceinline__ u64 add_mod(u64 x, u64 y, u64 p) {
+    return (x >= p - y) ? (x + y - p) : (x + y);
+}
+
+// Encode a small plain base as a*R mod p (a < p) using only modular
+// additions and doublings, avoiding a full Montgomery multiplication
+// against R^2.  This is what lets the context drop r2 entirely.
+__device__ __forceinline__ u64 gpu_mont_encode_small(u64 a, u64 mont_one,
+                                                     u64 p) {
+    u64 result = 0;
+    u64 x = mont_one;  // mont_one * 2^k mod p
+    while (a) {
+        if (a & 1) result = add_mod(result, x, p);
+        a >>= 1;
+        if (a) x = double_mod(x, p);
+    }
+    return result;
 }
 
 __device__ GpuMontgomery gpu_mont_context(u64 p) {
@@ -67,17 +89,11 @@ __device__ GpuMontgomery gpu_mont_context(u64 p) {
         #pragma unroll
         for (int i = 0; i < 64; ++i) x = double_mod_small(x, p);  // R mod p
         ctx.mont_one = x;
-        #pragma unroll
-        for (int i = 0; i < 64; ++i) x = double_mod_small(x, p);  // 2^128 mod p
-        ctx.r2 = x;
     } else {
         u64 x = 1;
         #pragma unroll
         for (int i = 0; i < 64; ++i) x = double_mod(x, p);  // R mod p
         ctx.mont_one = x;
-        #pragma unroll
-        for (int i = 0; i < 64; ++i) x = double_mod(x, p);  // 2^128 mod p
-        ctx.r2 = x;
     }
     return ctx;
 }
@@ -140,7 +156,15 @@ __device__ __forceinline__ u64 gpu_mont_mul(u64 a, u64 b,
     return r;
 }
 
-__device__ u64 gpu_mont_expmod(u64 a, u64 exp, const GpuMontgomery &ctx) {
+// Exponentiation with an already-Montgomery-encoded base: factor is
+// a*R mod p, so the result is a^exp * R mod p (each mont_mul keeps
+// exactly one R factor).  Callers encode the base themselves --
+// gpu_mont_encode_small for small MR bases, a single doubling for
+// Pocklington's base 2 -- so no R^2 entry conversion is needed.
+// Unloaded A/B (sieve 50): 3,334 vs 3,355 ms median, 3,314 vs 3,361
+// ms mean for 100M s, candidate faster in 7 of 8 runs, byte-identical.
+__device__ u64 gpu_mont_expmod_mont(u64 factor, u64 exp,
+                                    const GpuMontgomery &ctx) {
     if (exp == 0) return ctx.mont_one;  // R mod p
     // Handle the low bit directly: when it is set, result starts at the
     // encoded base instead of multiplying mont_one * factor (which is
@@ -148,7 +172,6 @@ __device__ u64 gpu_mont_expmod(u64 a, u64 exp, const GpuMontgomery &ctx) {
     // -- the common case for Miller-Rabin d, which is always odd.
     // Unloaded A/B (3 reps, plus a 2-rep run): combined mean 3,154 vs
     // 3,292 ms for 100M s (-4.2%), every pair faster, byte-identical.
-    u64 factor = gpu_mont_mul(a, ctx.r2, ctx);  // a*R mod p
     u64 result = (exp & 1) ? factor : ctx.mont_one;
     exp >>= 1;
     while (exp > 0) {
@@ -177,12 +200,23 @@ __device__ u64 gpu_gcd(u64 a, u64 b) {
 // 50: 3,332 vs 4,114 ms median for 100M s (-19.0%, byte-identical).
 __device__ int gpu_pocklington(u64 p, u64 q, u64 s_over_q, u64 n,
                                const GpuMontgomery &ctx) {
+    if ((p & 1) == 0) return 0;  // p > 2 here: even implies composite
     const u64 e = s_over_q * n;  // (p-1)/q
-    // expmod returns the Montgomery-encoded value; convert y back to
-    // plain form before raising it to q and taking gcd(y-1, p).
-    const u64 y = gpu_mont_mul(gpu_mont_expmod(2, e, ctx), 1, ctx);
-    if (gpu_mont_expmod(y, q, ctx) != ctx.mont_one) return 0;  // Fermat fail
-    const u64 g = gpu_gcd(y - 1, p);
+    // Keep y in Montgomery form throughout: y_mont = 2^e * R mod p, so
+    // raising it to q with the encoded-base exponentiation gives
+    // 2^(e*q) * R mod p, and the Fermat check is just mont_one.  No
+    // decode/re-encode round trip.  The GCD condition also survives
+    // in encoded form: |y_mont - mont_one| is congruent to
+    // R*(y-1) mod p, and gcd(R, p) = 1 for odd p, so its gcd with p
+    // equals gcd(y-1, p) (g == p iff y == 1, as before).
+    const u64 base2_mont = double_mod(ctx.mont_one, p);  // 2*R mod p
+    const u64 y_mont = gpu_mont_expmod_mont(base2_mont, e, ctx);
+    if (gpu_mont_expmod_mont(y_mont, q, ctx) != ctx.mont_one)
+        return 0;  // Fermat fail
+    const u64 diff = (y_mont >= ctx.mont_one)
+                         ? (y_mont - ctx.mont_one)
+                         : (ctx.mont_one - y_mont);
+    const u64 g = gpu_gcd(diff, p);
     if (g == 1) return 1;   // Pocklington certificate
     if (g < p) return 0;    // nontrivial factor
     return -1;              // y == 1: base 2 inconclusive
@@ -237,7 +271,8 @@ __device__ bool gpu_is_prime(u64 p, bool covers_37) {
         // no-op and the runtime division can be skipped entirely.
         u64 a = (p > 1662803ULL) ? bases[i] : bases[i] % p;
         if (a == 0) continue;  // p divides the base: no information
-        u64 x = gpu_mont_expmod(a, d, ctx);
+        u64 x = gpu_mont_expmod_mont(gpu_mont_encode_small(a, ctx.mont_one, p),
+                                     d, ctx);
         if (x == mont_one || x == mont_pminus1) continue;
         bool passes = false;
         for (unsigned j = 1; j < r; ++j) {
@@ -564,7 +599,20 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
     // Chunk the range so the host-side result buffer stays bounded.
     // Allocate the device output buffer once for the largest chunk and
     // reuse it for every chunk.
-    constexpr u64 kChunk = 1u << 20;
+#ifndef DP_CHUNK
+// Chunk size in s values.  1M is the bottom of a U: smaller chunks
+// lose to per-chunk fixed costs (kernel launch, async-factor spawn,
+// copy round-trips) and the per-worker trial-prime scan becoming
+// dominant; larger chunks blow the host trial-division residual
+// arrays out of L3 (1M = ~8.4 MB across 12 workers; 16M = ~132 MB),
+// so factorization grows super-linearly and the GPU starves.
+// Measured unloaded at sieve 50 for 100M s at s = 1125873176308,
+// every candidate run slower, all byte-identical: 256K 4,015 vs
+// 3,315 ms (+21.1%), 512K 3,571 vs 3,336 ms (+7.0%), 4M 3,777 vs
+// 3,300 ms (+14.5%), 16M 5,141 vs 3,268 ms (+57.3%).
+#define DP_CHUNK (1u << 20)
+#endif
+    constexpr u64 kChunk = DP_CHUNK;
     if (!check(cudaMalloc(&d_out, kChunk * sizeof(u64)), err)) {
         cleanup();
         return false;
@@ -601,7 +649,8 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
 // 100M s, every candidate run faster); 512 lost by 2.8% (5,631 vs
 // 5,479 ms). 256 re-tested on the current kernel at sieve 50: 3,126 vs
 // 3,082 ms median (control faster in both pairs, byte-identical).
-// TILE stays 2.
+// 64 re-tested on the current kernel at sieve 50: 3,185 vs 3,188 ms
+// median (wash, all runs byte-identical). TILE stays 2.
 #define DP_BLOCK 128
 #endif
         const int block = DP_BLOCK;

@@ -223,6 +223,9 @@ byte-identical), so sieve 50 stays the GPU default.
 stays the default. `DP_BLOCK=256` was likewise re-tested on the
 current kernel at sieve 50: 3,126 ms vs 3,082 ms median for 100M `s`
 at `s = 1125873176308` (control faster in both pairs, all runs
+byte-identical), so BLOCK 128 stays the default. `DP_BLOCK=64` was
+likewise re-tested on the current kernel at sieve 50: 3,185 ms vs
+3,188 ms median for 100M `s` at `s = 1125873176308` (wash, all runs
 byte-identical), so BLOCK 128 stays the default. A Montgomery setup
 cleanup was then adopted: `gpu_mont_expmod` handles
 the low exponent bit directly (saving a wasted `mont_one * factor`
@@ -231,8 +234,35 @@ specializes doubling for `p < 2^63`. A first A/B was inconclusive
 (3,359 vs 3,518 ms median, overlapping), but a 3-rep confirmation
 favored the candidate in every pair (3,078 vs 3,179 ms median);
 combined over 10 runs per side: 3,154 vs 3,292 ms mean (−4.2%),
-all runs byte-identical.
-A dedicated `gpu_mont_square` (full-product formation with 3
+all runs byte-identical. The `R²` entry conversion was then
+eliminated: `gpu_mont_context` now builds only `mont_one` (64
+doublings instead of 128), small MR bases are encoded by additions
+and doublings (`gpu_mont_encode_small`), and the Pocklington path
+keeps `y` in Montgomery form (GCD via `|y_mont − mont_one|`, no
+decode/re-encode). Measured unloaded at sieve 50: 3,334 ms vs
+3,355 ms median (3,314 vs 3,361 ms mean, candidate faster in 7 of 8
+runs) for 100M `s` at `s = 1125873176308`, all runs byte-identical —
+a small win, kept mainly for the simpler context. A fused
+4-instruction `muladd_ptx` (`mad.lo.cc` + `madc.hi` + `add.cc` +
+`addc` in one asm block) was then rejected: it did shrink SASS
+(27,832 vs 28,360 instruction lines) but measured 3,348 ms vs
+3,339 ms median for 100M `s` at `s = 1125873176308` (mean 3,352 vs
+3,341 ms, all runs byte-identical) — the SASS win did not translate
+end-to-end.
+A sliding-window exponentiation (window 4, odd-power table for
+`exp >= 256` in `gpu_mont_expmod_mont`) was rejected unloaded at
+sieve 50: 3,740 ms vs 3,353 ms median for 100M `s` at
+`s = 1125873176308` (+11.5%, every candidate run slower, all runs
+byte-identical) — the dynamically-indexed table costs more than the
+saved general multiplications. Remaining Pocklington follow-ups were
+audited rather than benchmarked: a base-3 retry for inconclusive
+base-2 results can never fire, since base 2 was inconclusive on 0 of
+2,629,681 eligible candidates in a 1M-`s` frontier audit
+(`bench/pocklington_base3.cpp`, all decisions MR-verified); a
+prime-power-only extension (`q^a > sqrt(p)` with `q <= sqrt(p)`)
+adds only 77 first primes per 1M `s`; and a shared squaring ladder
+only helps the generalized path, whose host factorization already
+dominates. A dedicated `gpu_mont_square` (full-product formation with 3
 multiplications instead of 4, then the two CIOS reduction steps) was
 rejected unloaded at sieve 50: 3,619 ms vs 3,471 ms median for 100M `s`
 at `s = 1125873176308` (+4.3%, candidate slower in 6 of 8 runs, all
@@ -240,7 +270,23 @@ runs byte-identical) — the extra middle-term carry bookkeeping costs
 more than the saved `muladd_ptx`. The generalized (multi-factor)
 Pocklington path was likewise rejected: even after three host
 factorization rewrites, host trial division (~58 ms per 1M-`s` chunk)
-could not hide behind the ~13 ms kernel. A 32-wide sieve block
+could not hide behind the ~13 ms kernel. The cheaper top-2 variant
+(two largest prime powers per `s`, O(1) host insertion, one Fermat
+check plus a batched GCD; covers `k <= 2`, ~98% of first primes) was
+rejected unloaded at sieve 50: 5,021 ms vs 3,473 ms median for 100M `s`
+at `s = 1125873176308` (+44.6%, every candidate run slower, all runs
+byte-identical) — the extra host insertion and 4x upload dominate any
+kernel saving. Chunk size (`DP_CHUNK`, default 1M `s`) was also
+re-tested: 1M is the bottom of a U — 256K measured 4,015 ms vs
+3,315 ms median (+21.1%) and 512K 3,571 vs 3,336 ms (+7.0%), while
+4M measured 3,777 vs 3,300 ms (+14.5%) and 16M 5,141 vs 3,268 ms
+(+57.3%) for 100M `s` at `s = 1125873176308`, sieve 50, every
+candidate run slower, all runs byte-identical. Small chunks lose
+to per-chunk fixed costs and the per-worker trial-prime scan
+becoming dominant; large chunks blow the host trial-division
+residual arrays out of L3 (1M = ~8.4 MB across 12 workers; 16M =
+~132 MB), so factorization grows super-linearly and the GPU
+starves. A 32-wide sieve block
 (progressive-window first step) was rejected: 4,872 ms vs 3,305 ms
 median for 100M `s` at `s = 1125873176308` (+47%, every candidate run
 slower, all runs byte-identical) — the per-block prime-loop overhead
@@ -263,6 +309,34 @@ literal-constant (magic-multiply) setup divisions, 4.3× faster than
 runtime division in isolation (55–57 B `s`/s vs 13 B `s`/s), were a
 wash in the fused kernel (499/488 ms vs 489/478 ms for 5M `s`) — the
 25 setup divisions are negligible next to Miller-Rabin.
+  An `IMAD.WIDE` muladd (PTX `mul.wide.u32` + 64-bit add, which ptxas
+  fuses into a single `IMAD.WIDE.U32` + `IADD.64`, verified in SASS)
+  was rejected on a dependent-chain microbenchmark
+  (`bench/wide_muladd.cu`): 617-633 Gmuladd/s vs 1,073-1,103
+  Gmuladd/s for the current `mad.lo`/`mad.hi` pair - 64-bit multiplies
+  are ~10 cycles/op on SM_120 (no dedicated 64-bit ALU), so the
+  shorter SASS loses. A binary (Stein) GCD replacing `gpu_gcd`'s
+  `a % b` (`bench/binary_gcd.cu`) was also rejected: correct on 1M
+  random pairs, but only 4,968 vs 4,140 Mgcd/s in throughput - the
+  `div.u64` subroutine pipelines across warps, and one GCD per ~110
+  Montgomery multiplies caps the end-to-end win well under 1%.
+  Forcing `__launch_bounds__(128, 5)` on the tile kernel was also
+  rejected: it drops the N=15 instantiation from 108 to 94 registers
+  with 0 spills (4 -> 5 blocks/SM), but measured 3,590 ms vs 3,345 ms
+  median for 100M `s` at `s = 1125873176308` (sieve 50, 4 reps,
+  slower in every pair, all 16 runs byte-identical) - the kernel is
+  integer-pipe-bound, not occupancy-bound, so the extra resident
+  blocks only add scheduling pressure.
+  A 3-limb CIOS `gpu_mont_mul` for `p < 2^63` (the 4th limb is
+  provably zero: the `i=0` partial sum is `< 2^96` and the final
+  value is `< 2p < 2^64`, so `T[2]` ends at 0 with one conditional
+  subtract; verified against the 4-limb version on 2M adversarial
+  pairs in `bench/mont3.cu`, plus `double_mod_small` specialization
+  of the small-base encoding) was also a wash: 3,181 ms vs 3,179 ms
+  median for 100M `s` at `s = 1125873176308` (sieve 50, 4 reps,
+  faster in 2 of 8 runs, all 16 runs byte-identical). The saved
+  carry blocks are not on the critical path, so the 4-limb version
+  stays.
   Alternative compilers were also tested: Clang 23.1.7 (LLVM NVPTX
   backend, `--cuda-gpu-arch=sm_120`, MSVC host) builds the kernel
   cleanly and byte-identically, but uses far more registers
