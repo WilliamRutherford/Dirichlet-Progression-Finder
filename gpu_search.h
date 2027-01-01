@@ -36,10 +36,13 @@ bool available();
 // caller should fall back to the CPU search for the same range.  If a
 // result is 0 (s*n + 1 would exceed the u64 range), `overflowed` is set
 // and the caller must abort rather than fall back or skip that s.
+// host_threads caps the threads used for the host-side largest-prime-
+// factor computation (Pocklington path); 0 means a quarter of
+// hardware_concurrency, leaving three quarters free for other work.
 bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
            std::uint64_t initial_max_p,
            std::vector<std::pair<std::uint64_t, std::uint64_t>> &records,
            std::uint64_t &final_max_p, std::string &err, bool &overflowed,
-           std::uint64_t &overflow_s);
+           std::uint64_t &overflow_s, unsigned host_threads = 0);
 
 }  // namespace gpu_search

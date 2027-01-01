@@ -16,6 +16,9 @@
 
 #include <cuda_runtime.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -478,6 +481,31 @@ std::vector<u64> sieve_primes_up_to(u64 limit) {
     return primes;
 }
 
+// Barrett reciprocal for division by a fixed d: mu = floor(2^64 / d)
+// (computed with u64 division only, no __int128), quotient is the high
+// word of mu * x, corrected by at most one multiplication step (verified
+// over 3M random cases for x < 2^47, d <= 1,061,074).  Replaces the two
+// div r64 instructions (% and /=) per multiple visit with one 128-bit
+// multiply: ~2x faster at 6-12 threads in bench/factor_early_exit.cpp.
+inline u64 barrett_mu(u64 d) {
+    const u64 a = (1ULL << 63) / d;
+    const u64 r = (1ULL << 63) % d;
+    return 2 * a + (2 * r >= d ? 1 : 0);
+}
+
+inline u64 barrett_div(u64 x, u64 d, u64 mu) {
+#if defined(_MSC_VER)
+    u64 hi;
+    _umul128(mu, x, &hi);  // hi = (mu * x) >> 64
+    u64 q = hi;
+#else
+    u64 q = static_cast<u64>(((__uint128_t)mu * x) >> 64);
+#endif
+    while (q * d > x) --q;
+    while ((q + 1) * d <= x) ++q;
+    return q;
+}
+
 // Largest prime factor of each s in [start, start + count), computed by
 // segmented trial division over the given trial primes (all primes up
 // to sqrt(start + count - 1)).  Partitioned across host threads; each
@@ -485,24 +513,71 @@ std::vector<u64> sieve_primes_up_to(u64 limit) {
 // After trial division by all primes <= sqrt(end), any residual > 1 is
 // prime (a composite residual would have a factor <= sqrt(end)).
 std::vector<u64> largest_prime_factors(u64 start, u64 count,
-                                       const std::vector<u64> &primes) {
+                                       const std::vector<u64> &primes,
+                                       unsigned max_threads = 0) {
     std::vector<u64> out(static_cast<std::size_t>(count), 0);
     if (count == 0) return out;
-    unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0) hw = 1;
+    // Cap the thread count so the factorization does not consume the
+    // whole machine.  0 means a quarter of hardware_concurrency
+    // (3 of 12 on a Ryzen 5 3600, leaving 9 free).  Pre-Barrett,
+    // 6 threads cost +27% (4,022 vs 3,167 ms median) and 9 +3.2%
+    // (3,211-3,710 vs 3,138-3,364 ms) unloaded for 100M s at
+    // sieve 50.  Barrett division halves the factorization cost
+    // (isolated: 21.8 ms per 1M s at 3 threads vs ~24 ms
+    // kernel+copy window; 27-34 ms at 2).  Unloaded A/B confirmed
+    // both: 6 threads + Barrett median 3,142 ms vs 3,308 ms for
+    // the 12-thread control, and 3 threads + Barrett median
+    // 3,102 ms vs 3,240 ms, candidate faster in all 8 pairs, all
+    // byte-identical.  The CPU was never the throughput bottleneck
+    // (kernel ~13 ms per 1M s), but factorization above the
+    // kernel+copy window made chunks wait at the std::async join;
+    // Barrett pulls 3 threads under that window.
+    unsigned hw = max_threads;
+    if (hw == 0) {
+        unsigned hc = std::thread::hardware_concurrency();
+        hw = hc ? std::max(1u, hc / 4) : 1;
+    }
     if (hw > count) hw = static_cast<unsigned>(count);
+    std::vector<u64> mus(primes.size());
+    for (std::size_t k = 0; k < primes.size(); ++k) mus[k] = barrett_mu(primes[k]);
     auto worker = [&](u64 sub_start, u64 sub_count) {
         std::vector<u64> residual(static_cast<std::size_t>(sub_count));
         for (u64 i = 0; i < sub_count; ++i)
             residual[static_cast<std::size_t>(i)] = sub_start + i;
         const u64 sub_end = sub_start + sub_count;
-        for (u64 q : primes) {
-            const u64 first = (sub_start + q - 1) / q * q;
-            for (u64 v = first; v < sub_end; v += q) {
-                const std::size_t i = static_cast<std::size_t>(v - sub_start);
-                while (residual[i] % q == 0) {
-                    residual[i] /= q;
-                    out[static_cast<std::size_t>(sub_start - start + i)] = q;
+        for (std::size_t k = 0; k < primes.size(); ++k) {
+            const u64 q = primes[k];
+            if (q == 2) {
+                // q == 2 keeps the while loop: exponent passes would
+                // double the visits (N/2 + N/4 + ... = N).
+                const u64 first = (sub_start + q - 1) / q * q;
+                for (u64 v = first; v < sub_end; v += q) {
+                    const std::size_t i = static_cast<std::size_t>(v - sub_start);
+                    u64 r = residual[i];
+                    u64 quot = barrett_div(r, q, mus[k]);
+                    while (r - quot * q == 0) {
+                        r = quot;
+                        out[static_cast<std::size_t>(sub_start - start + i)] = q;
+                        quot = barrett_div(r, q, mus[k]);
+                    }
+                    residual[i] = r;
+                }
+            } else {
+                // Exponent passes: divisibility by q is guaranteed at
+                // every multiple visit (residual has only smaller,
+                // coprime primes removed), so multiples of q, then q^2,
+                // then q^3, ... each need exactly one Barrett division
+                // instead of the while loop's speculative second one.
+                u64 step = q;
+                while (step < sub_end) {
+                    const u64 first = (sub_start + step - 1) / step * step;
+                    for (u64 v = first; v < sub_end; v += step) {
+                        const std::size_t i = static_cast<std::size_t>(v - sub_start);
+                        residual[i] = barrett_div(residual[i], q, mus[k]);
+                        out[static_cast<std::size_t>(sub_start - start + i)] = q;
+                    }
+                    if (step > sub_end / q) break;
+                    step *= q;
                 }
             }
         }
@@ -556,7 +631,7 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
            std::uint64_t initial_max_p,
            std::vector<std::pair<std::uint64_t, std::uint64_t>> &records,
            std::uint64_t &final_max_p, std::string &err, bool &overflowed,
-           std::uint64_t &overflow_s) {
+           std::uint64_t &overflow_s, unsigned host_threads) {
     overflowed = false;
     overflow_s = 0;
     using u64 = std::uint64_t;
@@ -633,7 +708,8 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
     }
     std::vector<u64> cur_q;
     if (use_pocklington)
-        cur_q = largest_prime_factors(start, std::min(kChunk, steps), trial_primes);
+        cur_q = largest_prime_factors(start, std::min(kChunk, steps),
+                                      trial_primes, host_threads);
     std::vector<u64> host_out;
     u64 max_p = initial_max_p;
     for (u64 done = 0; done < steps;) {
@@ -706,7 +782,7 @@ bool batch(std::uint64_t start, std::uint64_t steps, std::uint64_t sieve_limit,
             const u64 next_chunk = std::min(kChunk, steps - done - chunk);
             next_q = std::async(std::launch::async, largest_prime_factors,
                                 start + done + chunk, next_chunk,
-                                std::cref(trial_primes));
+                                std::cref(trial_primes), host_threads);
         }
         host_out.resize(static_cast<std::size_t>(chunk));
         if (!check(cudaMemcpy(host_out.data(), d_out, chunk * sizeof(u64),

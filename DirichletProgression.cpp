@@ -88,7 +88,8 @@ constexpr u64 kDefaultSieveLimit = 100;
 // Pocklington kernel sieve 37 was again a wash (3,354 vs 3,316 ms
 // median, overlapping).  Sieve 25 with the tile dispatch added
 // (case 9) was also a wash (3,290 vs 3,245 ms median, two pairs
-// each way), so 50 stays the GPU default.  CPU path keeps 100
+// each way).  Sieve 30 (case 10) was slower (3,259 vs 3,186 ms
+// median), so 50 stays the GPU default.  CPU path keeps 100
 // (tuned there).
 constexpr u64 kDefaultGpuSieveLimit = 50;
 constexpr std::size_t kBlockSize = 64;
@@ -604,6 +605,11 @@ void print_usage(const char *prog) {
         << "  --state    state file to read/write (default: <output>.state)\n"
         << "  --steps    number of s values to test (default: " << kDefaultSteps << ")\n"
         << "  --threads  worker threads (default: hardware_concurrency)\n"
+        << "  --gpu-threads  host threads for the GPU path's largest-prime-\n"
+        << "             factor computation (default: a quarter of\n"
+        << "             hardware_concurrency, leaving the rest free)\n"
+        << "  --low-priority  run at BelowNormal priority (Windows) /\n"
+        << "             nice +10, so other apps preempt the search\n"
         << "  --gpu      search with the CUDA GPU path instead of CPU threads\n"
         << "             (requires a CUDA build; --cpu selects the CPU path,\n"
         << "             the default; on any GPU failure the batch falls back\n"
@@ -675,6 +681,8 @@ int main(int argc, char *argv[]) {
     bool start_given = false;
     u64 steps = kDefaultSteps;
     unsigned threads = 0;
+    unsigned gpu_threads = 0;  // 0 = a quarter of hardware_concurrency
+    bool low_priority = false;
     u64 sieve_limit = kDefaultSieveLimit;
     bool sieve_given = false;
     u64 single_s = 0;
@@ -697,6 +705,8 @@ int main(int argc, char *argv[]) {
         else if (arg == "--start") { start = std::stoull(next("--start")); start_given = true; }
         else if (arg == "--steps") steps = std::stoull(next("--steps"));
         else if (arg == "--threads") threads = static_cast<unsigned>(std::stoul(next("--threads")));
+        else if (arg == "--gpu-threads") gpu_threads = static_cast<unsigned>(std::stoul(next("--gpu-threads")));
+        else if (arg == "--low-priority") { low_priority = true; }
         else if (arg == "--sieve") { sieve_limit = std::stoull(next("--sieve")); sieve_given = true; }
         else if (arg == "--state") { state_path = next("--state"); state_given = true; }
         else if (arg == "--single") { single_s = std::stoull(next("--single")); single_given = true; }
@@ -712,7 +722,18 @@ int main(int argc, char *argv[]) {
         unsigned hw = std::thread::hardware_concurrency();
         threads = hw == 0 ? 1 : hw;
     }
-    if (steps == 0 || threads == 0) { std::cerr << "steps and threads must be > 0\n"; return 1; }
+    if (gpu_threads == 0) {
+        unsigned hw = std::thread::hardware_concurrency();
+        gpu_threads = hw == 0 ? 1 : std::max(1u, hw / 4);
+    }
+    if (steps == 0 || threads == 0 || gpu_threads == 0) { std::cerr << "steps and threads must be > 0\n"; return 1; }
+    if (low_priority) {
+#if defined(_WIN32)
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+#else
+        nice(10);
+#endif
+    }
     if (use_gpu || hybrid) {
 #if !defined(DP_WITH_CUDA)
         std::cerr << "--gpu/--hybrid require a CUDA build (nvcc); this binary is CPU-only\n";
@@ -836,7 +857,7 @@ int main(int argc, char *argv[]) {
         u64 gpu_overflow_s = 0;
         gpu_ok = gpu_search::batch(start, gpu_steps, gpu_sieve_limit,
                                    initial_max_p, records, max_p, gpu_err,
-                                   gpu_overflowed, gpu_overflow_s);
+                                   gpu_overflowed, gpu_overflow_s, gpu_threads);
         if (cpu_thread.joinable()) cpu_thread.join();
         if (!gpu_ok && gpu_overflowed) overflow_abort(gpu_overflow_s);
         if (!gpu_ok) {
@@ -863,7 +884,7 @@ int main(int argc, char *argv[]) {
         u64 gpu_overflow_s = 0;
         gpu_ok = gpu_search::batch(start, steps, gpu_sieve_limit, initial_max_p,
                                    records, max_p, gpu_err, gpu_overflowed,
-                                   gpu_overflow_s);
+                                   gpu_overflow_s, gpu_threads);
         if (!gpu_ok && gpu_overflowed) overflow_abort(gpu_overflow_s);  // no fallback
         if (!gpu_ok)
             std::cerr << "GPU batch failed (" << gpu_err

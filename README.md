@@ -70,6 +70,57 @@ last CSV record (or from `s = 1` if there is no CSV).
 - `--threads T` — worker threads (default: hardware concurrency). Each
   `s` is independent except for the running maximum, so chunks are
   computed in parallel and merged in `s` order afterwards.
+- `--gpu-threads T` — host threads for the GPU path's largest-prime-factor
+  computation (default: a quarter of hardware concurrency, e.g. 3
+  of 12 on a Ryzen 5 3600, leaving 9 free for other work;
+  `--gpu-threads 12` restores the old full-machine behaviour).
+  Pre-Barrett, 10 of 12 measured a wash vs 12 (3,263 vs 3,284 ms
+  median for 100M `s` at sieve 50), while 6 of 12 cost +27%
+  (4,022 vs 3,167 ms) and 9 of 12 +3.2% with a wide 3,211–3,710
+  ms spread. Barrett reciprocal division in the factorization
+  (~2× faster, `bench/factor_early_exit.cpp`) restored the
+  6-thread default: unloaded A/B median 3,142 ms (6 threads +
+  Barrett) vs 3,308 ms (12-thread control), all byte-identical.
+  Isolated Barrett factorization is 21.8 ms per 1M `s` at 3
+  threads (27–34 ms at 2), and unloaded A/B confirmed the
+  3-thread default: median 3,102 ms (3 threads + Barrett) vs
+  3,240 ms (12-thread control), candidate faster in all 8
+  pairs, all byte-identical. The CPU was never the throughput
+  bottleneck (kernel ~13 ms per 1M `s`), but factorization
+  above the kernel+copy window made chunks wait at the
+  `std::async` join; Barrett pulls 3 threads under that
+  window. An early-exit variant of the
+  factorization (retiring an `s` once `q² > residual` proves its
+  residual prime, plus sweeps and a `residual >= q` guard) was
+  prototyped in the same bench and rejected: 30–45% slower than the
+  plain scan at every thread count (all outputs identical) — the
+  multiples iteration dominates and most residuals only become
+  provably prime near the end of the prime list, so there is little
+  work to skip. Moving the factorization to the GPU was also
+  rejected: a segmented prototype (one block per 1024 `s`, then a
+  warp-local variant with one 512-`s` subrange per warp and Barrett
+  first multiples) took 357–485 ms, then 96–99 ms per 1M `s` at
+  `s = 1125873176308` (vs 35–56 ms host single-threaded, 21.8 ms at
+  3 host threads). An ablation doing zero multiples work — just the
+  prime loop, first-multiple computation and warp synchronisation —
+  still took 74–80 ms, so the serial per-prime loop paid once per
+  warp (82,905 primes × 1,953 warps) dominates; host factorization
+  pays it only once per worker. `gpu_search.cu` is unchanged.
+  One host-side improvement did land: the worker now uses exponent
+  passes for `q > 2` (multiples of `q`, then `q^2`, then `q^3`, ...,
+  exactly one Barrett division per visit, since divisibility by `q`
+  is guaranteed once smaller coprime primes have been removed)
+  while keeping the while-loop for `q = 2`, where exponent passes
+  would double the visits. Isolated in `bench/factor_powpass.cpp`
+  this was faster at the 3-thread default and best-or-tied at 2/6/12
+  threads (pure exponent passes only won single-threaded; a
+  Barrett-computed first multiple was a wash). Gated with `make check`
+  and a byte-identical 2.1M-s frontier run, then confirmed unloaded
+  end-to-end (sieve 50/50, 4 reps): median 2,950 ms vs 2,983 ms
+  (−1.1%, candidate faster in 3 of 4 pairs, all 16 runs
+  byte-identical).
+- `--low-priority` — run at BelowNormal priority (Windows) / `nice +10`,
+  so other applications preempt the search when they compete for CPU.
 - `--sieve LIMIT` — sieve primes up to `LIMIT` (default: `100` on the CPU
   path, `50` on the GPU path — see below). For a
   fixed `s`, `s*n + 1` is divisible by a small prime `q` exactly when
@@ -217,6 +268,10 @@ back to the generic v1 kernel, measuring 5,327 vs 3,103 ms median);
 with the dispatch it was a wash: 3,290 ms vs 3,245 ms median for
 100M `s` at `s = 1125873176308` (two pairs each way, all runs
 byte-identical), so sieve 50 stays the GPU default.
+Sieve 30 (10 primes, `case 10` dispatch) was also re-tested on the
+current kernel: 3,259 ms vs 3,186 ms median for 100M `s` at
+`s = 1125873176308` (+2.3%, slower in 3 of 4 pairs, all runs
+byte-identical), so sieve 50 stays the GPU default.
 `DP_TILE=1` was re-tested on the current kernel at sieve 50:
 3,140 ms vs 3,106 ms median for 100M `s` at `s = 1125873176308`
 (control faster in both pairs, all runs byte-identical), so TILE 2
@@ -254,7 +309,13 @@ A sliding-window exponentiation (window 4, odd-power table for
 sieve 50: 3,740 ms vs 3,353 ms median for 100M `s` at
 `s = 1125873176308` (+11.5%, every candidate run slower, all runs
 byte-identical) — the dynamically-indexed table costs more than the
-saved general multiplications. Remaining Pocklington follow-ups were
+saved general multiplications. A register-variable window-3
+variant (MSB-first, all powers `p2`–`p7` in named registers, no
+indexed table, `exp >= 2^28`) was also rejected unloaded at sieve
+50: 3,294 ms vs 3,091 ms median for 100M `s` at
+`s = 1125873176308` (+6.6%, slower in 7 of 8 pairs, all runs
+byte-identical) — the extra register pressure offsets the saved
+multiplications. Remaining Pocklington follow-ups were
 audited rather than benchmarked: a base-3 retry for inconclusive
 base-2 results can never fire, since base 2 was inconclusive on 0 of
 2,629,681 eligible candidates in a 1M-`s` frontier audit
@@ -276,7 +337,15 @@ check plus a batched GCD; covers `k <= 2`, ~98% of first primes) was
 rejected unloaded at sieve 50: 5,021 ms vs 3,473 ms median for 100M `s`
 at `s = 1125873176308` (+44.6%, every candidate run slower, all runs
 byte-identical) — the extra host insertion and 4x upload dominate any
-kernel saving. Chunk size (`DP_CHUNK`, default 1M `s`) was also
+kernel saving. Re-tested after Barrett division and exponent passes
+cut the host cost (two largest distinct prime factors, a shift-only
+record, 16 B/`s` upload): still 3,748 ms vs 2,961 ms median
+(+26.6%, every pair slower, all 16 runs byte-identical). The
+generalized attempt costs ~2 exponentiations plus a Fermat check on
+the ~37% of candidates single-`q` misses, most of which are composites
+Miller–Rabin rejects with one witness — so the kernel, not the host,
+was the blocker both times. The multi-factor Pocklington line is
+closed. Chunk size (`DP_CHUNK`, default 1M `s`) was also
 re-tested: 1M is the bottom of a U — 256K measured 4,015 ms vs
 3,315 ms median (+21.1%) and 512K 3,571 vs 3,336 ms (+7.0%), while
 4M measured 3,777 vs 3,300 ms (+14.5%) and 16M 5,141 vs 3,268 ms
@@ -286,7 +355,16 @@ to per-chunk fixed costs and the per-worker trial-prime scan
 becoming dominant; large chunks blow the host trial-division
 residual arrays out of L3 (1M = ~8.4 MB across 12 workers; 16M =
 ~132 MB), so factorization grows super-linearly and the GPU
-starves. A 32-wide sieve block
+starves. Re-tested post-Barrett at 3 host threads: 2M measured
+3,995 vs 3,351 ms (+19.2%) and 4M 5,846 vs 3,132 ms (+86.7%) —
+the per-worker slice (699K / 1.4M `s`) is what blows up, not
+the chunk total, so 1M stays the default. Double-buffered async copies (ping-pong `d_q`/`d_out`
+buffers, pinned staging, next-chunk H2D on a copy stream overlapping
+the running kernel, async D2H) were also rejected: 5,325 ms vs
+3,165 ms median for 100M `s` at `s = 1125873176308` (+68%, every
+candidate run slower, all runs byte-identical) — the stream/event
+plumbing serialized worse than the synchronous copies it replaced.
+A 32-wide sieve block
 (progressive-window first step) was rejected: 4,872 ms vs 3,305 ms
 median for 100M `s` at `s = 1125873176308` (+47%, every candidate run
 slower, all runs byte-identical) — the per-block prime-loop overhead
